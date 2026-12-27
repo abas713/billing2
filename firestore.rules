@@ -1,0 +1,725 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Core Identity & Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function userDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function branchExists(branchId) {
+      return exists(/databases/$(database)/documents/branches/$(branchId));
+    }
+
+    function isBootstrapAdmin() {
+      return isVerified() && request.auth.token.email == 'umartriwangga@gmail.com';
+    }
+
+    function hasActiveProfile() {
+      return isVerified() && exists(userDocPath()) && get(userDocPath()).data.status == 'active';
+    }
+
+    function isSuperAdmin() {
+      return isBootstrapAdmin() || (
+        hasActiveProfile() && get(userDocPath()).data.roleId == 'super-admin'
+      );
+    }
+
+    function canAccessBranch(branchId) {
+      return isSuperAdmin() || (
+        hasActiveProfile() &&
+        branchId is string &&
+        branchId in get(userDocPath()).data.branchIds
+      );
+    }
+
+    function hasBranchListAccess() {
+      return isSuperAdmin() || (
+        hasActiveProfile() &&
+        resource.data.branchId in get(userDocPath()).data.branchIds
+      );
+    }
+
+    function hasPermission(perm) {
+      return isSuperAdmin() || (
+        hasActiveProfile() &&
+        exists(/databases/$(database)/documents/roles/$(get(userDocPath()).data.roleId)) &&
+        perm in get(/databases/$(database)/documents/roles/$(get(userDocPath()).data.roleId)).data.permissions
+      );
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidNum(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidBranch(data) {
+      return data.keys().hasAll(['code', 'name', 'city', 'address', 'phone', 'managerName', 'status', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'city', 'address', 'phone', 'managerName', 'status', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidStr(data.code, 2, 24) && data.code.matches('^[A-Z0-9_\\-]+$')
+        && isValidStr(data.name, 2, 100)
+        && isValidStr(data.city, 2, 80)
+        && isValidStr(data.address, 0, 240)
+        && isValidStr(data.phone, 0, 32)
+        && isValidStr(data.managerName, 0, 100)
+        && data.status in ['active', 'inactive']
+        && isValidStr(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRole(data) {
+      return data.keys().hasAll(['name', 'description', 'branchScope', 'permissions', 'isSystem', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'description', 'branchScope', 'permissions', 'isSystem', 'createdAt', 'updatedAt'])
+        && isValidStr(data.name, 2, 80)
+        && isValidStr(data.description, 0, 240)
+        && data.branchScope in ['all', 'assigned']
+        && data.permissions is list
+        && data.permissions.size() <= 30
+        && (data.permissions.size() == 0 || data.permissions[0] is string)
+        && data.isSystem is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'roleId', 'branchIds', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'roleId', 'branchIds', 'status', 'createdAt', 'updatedAt'])
+        && isValidStr(data.uid, 2, 128)
+        && isValidStr(data.email, 3, 160)
+        && isValidStr(data.displayName, 2, 100)
+        && isValidStr(data.roleId, 2, 64) && data.roleId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.branchIds is list
+        && data.branchIds.size() <= 20
+        && (data.branchIds.size() == 0 || data.branchIds[0] is string)
+        && data.status in ['active', 'suspended']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPackage(data) {
+      return data.keys().hasAll(['branchId', 'name', 'serviceType', 'downloadMbps', 'uploadMbps', 'priceIdr', 'mikrotikProfile', 'validityDays', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'name', 'serviceType', 'downloadMbps', 'uploadMbps', 'priceIdr', 'mikrotikProfile', 'validityDays', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.name, 2, 100)
+        && data.serviceType in ['pppoe', 'hotspot', 'dedicated']
+        && isValidNum(data.downloadMbps, 1, 100000)
+        && isValidNum(data.uploadMbps, 1, 100000)
+        && isValidNum(data.priceIdr, 0, 100000000)
+        && isValidStr(data.mikrotikProfile, 1, 80)
+        && isValidNum(data.validityDays, 1, 3650)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomer(data) {
+      return data.keys().hasAll(['branchId', 'fullName', 'phone', 'address', 'pppoeUser', 'serviceType', 'packageId', 'packageName', 'monthlyFee', 'status', 'ipAddress', 'onuSerial', 'oltName', 'ponPort', 'billingDay', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'fullName', 'phone', 'address', 'pppoeUser', 'serviceType', 'packageId', 'packageName', 'monthlyFee', 'status', 'ipAddress', 'onuSerial', 'oltName', 'ponPort', 'billingDay', 'lat', 'lng', 'photoDataUrl', 'mikrotikRouterId', 'mikrotikProfile', 'mikrotikSyncStatus', 'mikrotikLastSync', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.fullName, 2, 120)
+        && isValidStr(data.phone, 0, 32)
+        && isValidStr(data.address, 0, 240)
+        && isValidStr(data.pppoeUser, 0, 80)
+        && data.serviceType in ['pppoe', 'static', 'hotspot']
+        && isValidStr(data.packageId, 0, 64)
+        && isValidStr(data.packageName, 0, 100)
+        && isValidNum(data.monthlyFee, 0, 100000000)
+        && data.status in ['active', 'isolated', 'pending', 'terminated']
+        && isValidStr(data.ipAddress, 0, 45)
+        && isValidStr(data.onuSerial, 0, 64)
+        && isValidStr(data.oltName, 0, 80)
+        && isValidStr(data.ponPort, 0, 32)
+        && isValidNum(data.billingDay, 1, 28)
+        && (!('lat' in data) || isValidNum(data.lat, -90, 90))
+        && (!('lng' in data) || isValidNum(data.lng, -180, 180))
+        && (!('photoDataUrl' in data) || (data.photoDataUrl is string && data.photoDataUrl.size() <= 200000 && (data.photoDataUrl == '' || data.photoDataUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$'))))
+        && (!('mikrotikRouterId' in data) || isValidStr(data.mikrotikRouterId, 0, 64))
+        && (!('mikrotikProfile' in data) || isValidStr(data.mikrotikProfile, 0, 80))
+        && (!('mikrotikSyncStatus' in data) || data.mikrotikSyncStatus in ['synced', 'pending', 'error'])
+        && (!('mikrotikLastSync' in data) || isValidStr(data.mikrotikLastSync, 0, 32))
+        && isValidStr(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvoice(data) {
+      return data.keys().hasAll(['branchId', 'customerId', 'customerName', 'invoiceNo', 'period', 'amount', 'dueDate', 'status', 'paymentMethod', 'whatsappSent', 'paidAt', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'customerId', 'customerName', 'invoiceNo', 'period', 'amount', 'dueDate', 'status', 'paymentMethod', 'whatsappSent', 'paidAt', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidId(data.customerId)
+        && isValidStr(data.customerName, 1, 120)
+        && isValidStr(data.invoiceNo, 4, 48) && data.invoiceNo.matches('^[A-Z0-9_\\-]+$')
+        && isValidStr(data.period, 4, 16)
+        && isValidNum(data.amount, 0, 100000000)
+        && isValidStr(data.dueDate, 4, 20)
+        && data.status in ['unpaid', 'paid', 'overdue', 'cancelled']
+        && isValidStr(data.paymentMethod, 0, 40)
+        && data.whatsappSent is bool
+        && isValidStr(data.paidAt, 0, 40)
+        && isValidStr(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMikrotik(data) {
+      return data.keys().hasAll(['branchId', 'name', 'host', 'apiPort', 'rosVersion', 'apiUser', 'secretEnvKey', 'mode', 'status', 'activePppoe', 'activeHotspot', 'cpuPercent', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'name', 'host', 'apiPort', 'rosVersion', 'apiUser', 'secretEnvKey', 'mode', 'status', 'activePppoe', 'activeHotspot', 'cpuPercent', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.name, 2, 100)
+        && isValidStr(data.host, 3, 120)
+        && isValidNum(data.apiPort, 1, 65535)
+        && isValidStr(data.rosVersion, 1, 32)
+        && isValidStr(data.apiUser, 1, 64)
+        && isValidStr(data.secretEnvKey, 1, 64)
+        && data.mode in ['pppoe', 'hotspot', 'both']
+        && data.status in ['online', 'offline', 'warning']
+        && isValidNum(data.activePppoe, 0, 1000000)
+        && isValidNum(data.activeHotspot, 0, 1000000)
+        && isValidNum(data.cpuPercent, 0, 100)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGenieAcs(data) {
+      return data.keys().hasAll(['branchId', 'serialNumber', 'model', 'manufacturer', 'pppoeUser', 'customerName', 'firmware', 'rxPowerDbm', 'txPowerDbm', 'temperatureC', 'ssid', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'serialNumber', 'model', 'manufacturer', 'pppoeUser', 'customerName', 'firmware', 'rxPowerDbm', 'txPowerDbm', 'temperatureC', 'ssid', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.serialNumber, 4, 64)
+        && isValidStr(data.model, 1, 80)
+        && isValidStr(data.manufacturer, 1, 64)
+        && isValidStr(data.pppoeUser, 0, 80)
+        && isValidStr(data.customerName, 0, 120)
+        && isValidStr(data.firmware, 0, 64)
+        && isValidNum(data.rxPowerDbm, -60, 20)
+        && isValidNum(data.txPowerDbm, -60, 20)
+        && isValidNum(data.temperatureC, -20, 120)
+        && isValidStr(data.ssid, 0, 64)
+        && data.status in ['online', 'offline', 'los']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOlt(data) {
+      return data.keys().hasAll(['branchId', 'name', 'vendor', 'model', 'mgmtIp', 'totalPonPorts', 'activeOnus', 'offlineOnus', 'rxAvgDbm', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'name', 'vendor', 'model', 'mgmtIp', 'totalPonPorts', 'activeOnus', 'offlineOnus', 'rxAvgDbm', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.name, 2, 100)
+        && data.vendor in ['ZTE', 'Huawei', 'HSGQ', 'FiberHome', 'VSOL']
+        && isValidStr(data.model, 1, 80)
+        && isValidStr(data.mgmtIp, 3, 64)
+        && isValidNum(data.totalPonPorts, 1, 128)
+        && isValidNum(data.activeOnus, 0, 100000)
+        && isValidNum(data.offlineOnus, 0, 100000)
+        && isValidNum(data.rxAvgDbm, -60, 20)
+        && data.status in ['online', 'warning', 'offline']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHotspotBatch(data) {
+      return data.keys().hasAll(['branchId', 'batchCode', 'routerName', 'profileName', 'prefix', 'mode', 'durationLabel', 'priceIdr', 'quantity', 'usedCount', 'seed', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['branchId', 'batchCode', 'routerName', 'profileName', 'prefix', 'mode', 'durationLabel', 'priceIdr', 'quantity', 'usedCount', 'seed', 'createdBy', 'createdAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.batchCode, 4, 48) && data.batchCode.matches('^[A-Z0-9_\\-]+$')
+        && isValidStr(data.routerName, 1, 100)
+        && isValidStr(data.profileName, 1, 80)
+        && isValidStr(data.prefix, 0, 12)
+        && data.mode in ['user_only', 'up_equal']
+        && isValidStr(data.durationLabel, 1, 40)
+        && isValidNum(data.priceIdr, 0, 10000000)
+        && isValidNum(data.quantity, 1, 500)
+        && isValidNum(data.usedCount, 0, 500)
+        && data.usedCount <= data.quantity
+        && isValidStr(data.seed, 4, 48)
+        && isValidStr(data.createdBy, 1, 128)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWaTemplate(data) {
+      return data.keys().hasAll(['branchId', 'name', 'triggerEvent', 'gatewayProvider', 'messageBody', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'name', 'triggerEvent', 'gatewayProvider', 'messageBody', 'active', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.name, 2, 80)
+        && data.triggerEvent in ['invoice_created', 'due_reminder', 'payment_receipt', 'isolation_notice', 'manual']
+        && data.gatewayProvider in ['Fonnte', 'Wablas', 'Meta Cloud API', 'Custom Webhook']
+        && isValidStr(data.messageBody, 5, 1200)
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWaLog(data) {
+      return data.keys().hasAll(['branchId', 'customerName', 'phone', 'templateName', 'messagePreview', 'gatewayProvider', 'status', 'sentBy', 'createdAt'])
+        && data.keys().hasOnly(['branchId', 'customerName', 'phone', 'templateName', 'messagePreview', 'gatewayProvider', 'status', 'sentBy', 'createdAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.customerName, 1, 120)
+        && isValidStr(data.phone, 3, 32)
+        && isValidStr(data.templateName, 1, 80)
+        && isValidStr(data.messagePreview, 1, 300)
+        && isValidStr(data.gatewayProvider, 1, 40)
+        && data.status in ['queued', 'sent', 'failed']
+        && isValidStr(data.sentBy, 1, 128)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMetaSeed(data) {
+      return data.keys().hasAll(['initialized', 'initializedBy', 'initializedAt'])
+        && data.keys().hasOnly(['initialized', 'initializedBy', 'initializedAt'])
+        && data.initialized is bool
+        && isValidStr(data.initializedBy, 1, 128)
+        && data.initializedAt is timestamp;
+    }
+
+    function isValidFtthNode(data) {
+      return data.keys().hasAll(['branchId', 'code', 'name', 'nodeType', 'lat', 'lng', 'capacityPorts', 'usedPorts', 'splitter', 'rxPowerDbm', 'parentCode', 'status', 'notes', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'code', 'name', 'nodeType', 'lat', 'lng', 'capacityPorts', 'usedPorts', 'splitter', 'rxPowerDbm', 'parentCode', 'status', 'notes', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.code, 2, 48) && data.code.matches('^[A-Z0-9_\\-]+$')
+        && isValidStr(data.name, 2, 100)
+        && data.nodeType in ['olt', 'odc', 'odp', 'closure', 'customer']
+        && isValidNum(data.lat, -90, 90)
+        && isValidNum(data.lng, -180, 180)
+        && isValidNum(data.capacityPorts, 0, 2048)
+        && isValidNum(data.usedPorts, 0, 2048)
+        && isValidStr(data.splitter, 0, 24)
+        && isValidNum(data.rxPowerDbm, -60, 20)
+        && isValidStr(data.parentCode, 0, 48)
+        && data.status in ['active', 'full', 'maintenance', 'los']
+        && isValidStr(data.notes, 0, 240)
+        && isValidStr(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFtthLink(data) {
+      return data.keys().hasAll(['branchId', 'name', 'linkType', 'fromNodeId', 'toNodeId', 'coreCount', 'lengthMeters', 'status', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'name', 'linkType', 'fromNodeId', 'toNodeId', 'coreCount', 'lengthMeters', 'status', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.name, 2, 100)
+        && data.linkType in ['feeder', 'distribution', 'drop']
+        && isValidId(data.fromNodeId)
+        && isValidId(data.toNodeId)
+        && isValidNum(data.coreCount, 1, 576)
+        && isValidNum(data.lengthMeters, 0, 500000)
+        && data.status in ['active', 'cut', 'planned']
+        && isValidStr(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOutageTicket(data) {
+      return data.keys().hasAll(['branchId', 'ticketNo', 'customerId', 'customerName', 'pppoeUser', 'phone', 'category', 'priority', 'status', 'description', 'assignedTo', 'resolutionNote', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'ticketNo', 'customerId', 'customerName', 'pppoeUser', 'phone', 'category', 'priority', 'status', 'description', 'assignedTo', 'resolutionNote', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.ticketNo, 4, 48) && data.ticketNo.matches('^[A-Z0-9_\\-]+$')
+        && isValidStr(data.customerId, 0, 64)
+        && isValidStr(data.customerName, 2, 120)
+        && isValidStr(data.pppoeUser, 0, 80)
+        && isValidStr(data.phone, 0, 32)
+        && data.category in ['los', 'slow', 'disconnect', 'router', 'billing', 'other']
+        && data.priority in ['low', 'medium', 'high', 'critical']
+        && data.status in ['open', 'in_progress', 'resolved', 'closed']
+        && isValidStr(data.description, 3, 600)
+        && isValidStr(data.assignedTo, 0, 100)
+        && isValidStr(data.resolutionNote, 0, 400)
+        && isValidStr(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRadiusServer(data) {
+      return data.keys().hasAll(['branchId', 'name', 'host', 'authPort', 'acctPort', 'coaPort', 'nasIp', 'secretEnvKey', 'engine', 'status', 'lastSync', 'notes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'name', 'host', 'authPort', 'acctPort', 'coaPort', 'nasIp', 'secretEnvKey', 'engine', 'status', 'lastSync', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.name, 2, 100)
+        && isValidStr(data.host, 3, 120)
+        && isValidNum(data.authPort, 1, 65535)
+        && isValidNum(data.acctPort, 1, 65535)
+        && isValidNum(data.coaPort, 1, 65535)
+        && isValidStr(data.nasIp, 0, 64)
+        && isValidStr(data.secretEnvKey, 1, 64)
+        && data.engine in ['FreeRADIUS', 'UserManager', 'Custom RADIUS']
+        && data.status in ['online', 'warning', 'offline']
+        && isValidStr(data.lastSync, 0, 32)
+        && isValidStr(data.notes, 0, 240)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRadiusProfile(data) {
+      return data.keys().hasAll(['branchId', 'packageId', 'groupName', 'mikrotikRateLimit', 'burstLimit', 'addressPool', 'framedProtocol', 'simultaneousUse', 'sessionTimeoutSec', 'idleTimeoutSec', 'syncStatus', 'lastSync', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'packageId', 'groupName', 'mikrotikRateLimit', 'burstLimit', 'addressPool', 'framedProtocol', 'simultaneousUse', 'sessionTimeoutSec', 'idleTimeoutSec', 'syncStatus', 'lastSync', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.packageId, 1, 64)
+        && isValidStr(data.groupName, 2, 80)
+        && isValidStr(data.mikrotikRateLimit, 1, 80)
+        && isValidStr(data.burstLimit, 0, 80)
+        && isValidStr(data.addressPool, 0, 64)
+        && isValidStr(data.framedProtocol, 0, 32)
+        && isValidNum(data.simultaneousUse, 1, 100)
+        && isValidNum(data.sessionTimeoutSec, 0, 31536000)
+        && isValidNum(data.idleTimeoutSec, 0, 864000)
+        && data.syncStatus in ['synced', 'pending', 'error']
+        && isValidStr(data.lastSync, 0, 32)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRegistration(data) {
+      return data.keys().hasAll(['branchId', 'regCode', 'fullName', 'nik', 'phone', 'email', 'address', 'serviceType', 'packageId', 'packageName', 'monthlyFee', 'source', 'status', 'notes', 'reviewNote', 'reviewedBy', 'reviewedAt', 'convertedCustomerId', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'regCode', 'fullName', 'nik', 'phone', 'email', 'address', 'serviceType', 'packageId', 'packageName', 'monthlyFee', 'source', 'status', 'lat', 'lng', 'photoDataUrl', 'notes', 'reviewNote', 'reviewedBy', 'reviewedAt', 'convertedCustomerId', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.regCode, 4, 48) && data.regCode.matches('^[A-Z0-9_\\-]+$')
+        && isValidStr(data.fullName, 2, 120)
+        && isValidStr(data.nik, 0, 32)
+        && isValidStr(data.phone, 0, 32)
+        && isValidStr(data.email, 0, 120)
+        && isValidStr(data.address, 0, 240)
+        && data.serviceType in ['pppoe', 'static', 'hotspot']
+        && isValidStr(data.packageId, 0, 64)
+        && isValidStr(data.packageName, 0, 100)
+        && isValidNum(data.monthlyFee, 0, 100000000)
+        && data.source in ['web', 'whatsapp', 'sales', 'walk_in']
+        && data.status in ['pending', 'survey', 'approved', 'rejected']
+        && (!('lat' in data) || isValidNum(data.lat, -90, 90))
+        && (!('lng' in data) || isValidNum(data.lng, -180, 180))
+        && (!('photoDataUrl' in data) || (data.photoDataUrl is string && data.photoDataUrl.size() <= 200000 && (data.photoDataUrl == '' || data.photoDataUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$'))))
+        && isValidStr(data.notes, 0, 400)
+        && isValidStr(data.reviewNote, 0, 400)
+        && isValidStr(data.reviewedBy, 0, 128)
+        && isValidStr(data.reviewedAt, 0, 40)
+        && isValidStr(data.convertedCustomerId, 0, 64)
+        && isValidStr(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidManagedFile(data) {
+      return data.keys().hasAll(['branchId', 'name', 'category', 'mimeType', 'sizeBytes', 'storageKind', 'dataUrl', 'externalUrl', 'customerId', 'customerName', 'isActiveLogo', 'notes', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'name', 'category', 'mimeType', 'sizeBytes', 'storageKind', 'dataUrl', 'externalUrl', 'customerId', 'customerName', 'isActiveLogo', 'notes', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.name, 1, 140)
+        && data.category in ['logo', 'customer_photo', 'document', 'config', 'backup', 'other']
+        && isValidStr(data.mimeType, 0, 100)
+        && isValidNum(data.sizeBytes, 0, 50000000)
+        && data.storageKind in ['inline', 'link']
+        && data.dataUrl is string
+        && ((data.category == 'backup' && data.mimeType == 'application/json' && data.dataUrl.size() <= 750000) || data.dataUrl.size() <= 260000)
+        && (data.dataUrl == '' || data.dataUrl.matches('^data:(image/(jpeg|jpg|png|webp|gif)|application/pdf|text/plain|text/csv|application/json);base64,[A-Za-z0-9+/=]+$'))
+        && data.externalUrl is string
+        && data.externalUrl.size() <= 500
+        && (data.externalUrl == '' || data.externalUrl.matches('^https?://.+'))
+        && isValidStr(data.customerId, 0, 64)
+        && isValidStr(data.customerName, 0, 120)
+        && data.isActiveLogo is bool
+        && isValidStr(data.notes, 0, 300)
+        && isValidStr(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLedgerEntry(data) {
+      return data.keys().hasAll(['branchId', 'entryDate', 'period', 'entryType', 'category', 'description', 'referenceNo', 'amount', 'taxAmount', 'paymentMethod', 'sourceInvoiceId', 'notes', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['branchId', 'entryDate', 'period', 'entryType', 'category', 'description', 'referenceNo', 'amount', 'taxAmount', 'paymentMethod', 'sourceInvoiceId', 'notes', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.branchId)
+        && isValidStr(data.entryDate, 8, 20)
+        && isValidStr(data.period, 7, 10)
+        && data.entryType in ['income', 'expense']
+        && data.category in ['internet_billing', 'hotspot_voucher', 'installation_fee', 'upstream_bandwidth', 'equipment', 'salary', 'operational', 'tax_payment', 'other']
+        && isValidStr(data.description, 2, 200)
+        && isValidStr(data.referenceNo, 0, 64)
+        && isValidNum(data.amount, 0, 10000000000)
+        && isValidNum(data.taxAmount, 0, 10000000000)
+        && data.taxAmount <= data.amount
+        && isValidStr(data.paymentMethod, 0, 48)
+        && isValidStr(data.sourceInvoiceId, 0, 64)
+        && isValidStr(data.notes, 0, 300)
+        && isValidStr(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppConfig(data) {
+      return data.keys().hasAll(['companyName', 'tagline', 'npwp', 'email', 'phone', 'whatsapp', 'website', 'address', 'city', 'invoicePrefix', 'invoiceFooter', 'defaultBillingDay', 'bankAccounts', 'paymentGatewayProvider', 'paymentGatewayMode', 'paymentGatewayEnabled', 'paymentMerchantCode', 'paymentServerKeyEnv', 'paymentClientKeyRef', 'paymentCallbackUrl', 'paymentAutoVerify', 'paymentFeeBearer', 'paymentChannels', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['companyName', 'tagline', 'npwp', 'email', 'phone', 'whatsapp', 'website', 'address', 'city', 'invoicePrefix', 'invoiceFooter', 'defaultBillingDay', 'bankAccounts', 'paymentGatewayProvider', 'paymentGatewayMode', 'paymentGatewayEnabled', 'paymentMerchantCode', 'paymentServerKeyEnv', 'paymentClientKeyRef', 'paymentCallbackUrl', 'paymentAutoVerify', 'paymentFeeBearer', 'paymentChannels', 'updatedBy', 'updatedAt'])
+        && isValidStr(data.companyName, 2, 120)
+        && isValidStr(data.tagline, 0, 140)
+        && isValidStr(data.npwp, 0, 40)
+        && isValidStr(data.email, 0, 120)
+        && isValidStr(data.phone, 0, 32)
+        && isValidStr(data.whatsapp, 0, 32)
+        && isValidStr(data.website, 0, 140)
+        && isValidStr(data.address, 0, 240)
+        && isValidStr(data.city, 0, 80)
+        && isValidStr(data.invoicePrefix, 2, 12) && data.invoicePrefix.matches('^[A-Z0-9_\\-]+$')
+        && isValidStr(data.invoiceFooter, 0, 240)
+        && isValidNum(data.defaultBillingDay, 1, 28)
+        && data.bankAccounts is list
+        && data.bankAccounts.size() <= 10
+        && (data.bankAccounts.size() == 0 || data.bankAccounts[0] is map)
+        && data.paymentGatewayProvider in ['midtrans', 'xendit', 'tripay', 'duitku', 'qris_static', 'manual']
+        && data.paymentGatewayMode in ['sandbox', 'production']
+        && data.paymentGatewayEnabled is bool
+        && isValidStr(data.paymentMerchantCode, 0, 80)
+        && isValidStr(data.paymentServerKeyEnv, 0, 80)
+        && isValidStr(data.paymentClientKeyRef, 0, 80)
+        && isValidStr(data.paymentCallbackUrl, 0, 300)
+        && (data.paymentCallbackUrl == '' || data.paymentCallbackUrl.matches('^https?://.+'))
+        && data.paymentAutoVerify is bool
+        && data.paymentFeeBearer in ['customer', 'company']
+        && data.paymentChannels is list
+        && data.paymentChannels.size() <= 15
+        && (data.paymentChannels.size() == 0 || data.paymentChannels[0] is string)
+        && isValidStr(data.updatedBy, 1, 128)
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Match Rules ---
+
+    // 1. Branches
+    match /branches/{branchId} {
+      allow get: if isValidId(branchId) && (isSuperAdmin() || (hasActiveProfile() && branchId in get(userDocPath()).data.branchIds));
+      allow list: if isSuperAdmin() || (hasActiveProfile() && branchId in get(userDocPath()).data.branchIds);
+      allow create: if isValidId(branchId) && isValidBranch(incoming()) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time && isSuperAdmin();
+      allow update: if isValidId(branchId) && isValidBranch(incoming()) && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'city', 'address', 'phone', 'managerName', 'status', 'updatedAt']);
+      allow delete: if isValidId(branchId) && isSuperAdmin();
+    }
+
+    // 2. Roles
+    match /roles/{roleId} {
+      allow get: if isValidId(roleId) && (isSuperAdmin() || hasActiveProfile());
+      allow list: if isSuperAdmin() || (hasActiveProfile() && resource.data.branchScope in ['all', 'assigned']);
+      allow create: if isValidId(roleId) && isValidRole(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time && isSuperAdmin();
+      allow update: if isValidId(roleId) && isValidRole(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'branchScope', 'permissions', 'updatedAt']);
+      allow delete: if isValidId(roleId) && isSuperAdmin() && existing().isSystem == false;
+    }
+
+    // 3. Users (Strict PII isolation)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isSuperAdmin() || (isVerified() && request.auth.uid == userId));
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(userId) && isValidUser(incoming()) && incoming().uid == userId && incoming().createdAt == request.time && incoming().updatedAt == request.time && (
+        isSuperAdmin() || (
+          isVerified() && request.auth.uid == userId && incoming().email == request.auth.token.email && incoming().roleId == 'viewer-pending' && incoming().branchIds.size() == 0 && incoming().status == 'active'
+        )
+      );
+      allow update: if isValidId(userId) && isValidUser(incoming()) && incoming().uid == existing().uid && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (
+        (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'roleId', 'branchIds', 'status', 'updatedAt'])) ||
+        (isVerified() && request.auth.uid == userId && incoming().roleId == existing().roleId && incoming().branchIds == existing().branchIds && incoming().status == existing().status && incoming().email == existing().email && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+      );
+      allow delete: if isValidId(userId) && isSuperAdmin();
+    }
+
+    // 4. Service Packages
+    match /packages/{packageId} {
+      allow get: if isValidId(packageId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(packageId) && isValidPackage(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('packages.manage'));
+      allow update: if isValidId(packageId) && isValidPackage(incoming()) && incoming().branchId == existing().branchId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('packages.manage')) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'serviceType', 'downloadMbps', 'uploadMbps', 'priceIdr', 'mikrotikProfile', 'validityDays', 'active', 'updatedAt']);
+      allow delete: if isValidId(packageId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('packages.manage'));
+    }
+
+    // 5. Customers
+    match /customers/{customerId} {
+      allow get: if isValidId(customerId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(customerId) && isValidCustomer(incoming()) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('customers.manage'));
+      allow update: if isValidId(customerId) && isValidCustomer(incoming()) && incoming().branchId == existing().branchId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (
+        isSuperAdmin() ||
+        (hasPermission('customers.manage') && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'address', 'pppoeUser', 'serviceType', 'packageId', 'packageName', 'monthlyFee', 'status', 'ipAddress', 'onuSerial', 'oltName', 'ponPort', 'billingDay', 'lat', 'lng', 'photoDataUrl', 'mikrotikRouterId', 'mikrotikProfile', 'mikrotikSyncStatus', 'mikrotikLastSync', 'updatedAt'])) ||
+        (hasPermission('customers.isolate') && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+        (hasPermission('ftth.manage') && incoming().diff(existing()).affectedKeys().hasOnly(['lat', 'lng', 'updatedAt'])) ||
+        (hasPermission('mikrotik.manage') && incoming().diff(existing()).affectedKeys().hasOnly(['mikrotikRouterId', 'mikrotikProfile', 'mikrotikSyncStatus', 'mikrotikLastSync', 'updatedAt']))
+      );
+      allow delete: if isValidId(customerId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('customers.manage'));
+    }
+
+    // 6. Invoices (with terminal state lock for 'paid' / 'cancelled')
+    match /invoices/{invoiceId} {
+      allow get: if isValidId(invoiceId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(invoiceId) && isValidInvoice(incoming()) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('invoices.manage'));
+      allow update: if isValidId(invoiceId) && isValidInvoice(incoming()) && incoming().branchId == existing().branchId && incoming().customerId == existing().customerId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (
+        isSuperAdmin() ||
+        (existing().status in ['unpaid', 'overdue'] && hasPermission('invoices.pay') && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentMethod', 'paidAt', 'updatedAt'])) ||
+        (existing().status in ['unpaid', 'overdue'] && hasPermission('invoices.manage') && incoming().diff(existing()).affectedKeys().hasOnly(['amount', 'dueDate', 'status', 'whatsappSent', 'paymentMethod', 'paidAt', 'updatedAt'])) ||
+        (hasPermission('whatsapp.send') && incoming().diff(existing()).affectedKeys().hasOnly(['whatsappSent', 'updatedAt']))
+      );
+      allow delete: if isValidId(invoiceId) && isSuperAdmin();
+    }
+
+    // 7. MikroTik Routers
+    match /mikrotik_routers/{routerId} {
+      allow get: if isValidId(routerId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(routerId) && isValidMikrotik(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('mikrotik.manage'));
+      allow update: if isValidId(routerId) && isValidMikrotik(incoming()) && incoming().branchId == existing().branchId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('mikrotik.manage')) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'host', 'apiPort', 'rosVersion', 'apiUser', 'secretEnvKey', 'mode', 'status', 'activePppoe', 'activeHotspot', 'cpuPercent', 'updatedAt']);
+      allow delete: if isValidId(routerId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('mikrotik.manage'));
+    }
+
+    // 8. GenieACS CPE Devices
+    match /genieacs_devices/{deviceId} {
+      allow get: if isValidId(deviceId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(deviceId) && isValidGenieAcs(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('genieacs.provision'));
+      allow update: if isValidId(deviceId) && isValidGenieAcs(incoming()) && incoming().branchId == existing().branchId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('genieacs.provision')) && incoming().diff(existing()).affectedKeys().hasOnly(['model', 'manufacturer', 'pppoeUser', 'customerName', 'firmware', 'rxPowerDbm', 'txPowerDbm', 'temperatureC', 'ssid', 'status', 'updatedAt']);
+      allow delete: if isValidId(deviceId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('genieacs.provision'));
+    }
+
+    // 9. OLT Devices
+    match /olt_devices/{oltId} {
+      allow get: if isValidId(oltId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(oltId) && isValidOlt(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('olt.manage'));
+      allow update: if isValidId(oltId) && isValidOlt(incoming()) && incoming().branchId == existing().branchId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('olt.manage')) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'vendor', 'model', 'mgmtIp', 'totalPonPorts', 'activeOnus', 'offlineOnus', 'rxAvgDbm', 'status', 'updatedAt']);
+      allow delete: if isValidId(oltId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('olt.manage'));
+    }
+
+    // 10. Hotspot Voucher Batches
+    match /hotspot_batches/{batchId} {
+      allow get: if isValidId(batchId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(batchId) && isValidHotspotBatch(incoming()) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('hotspot.generate'));
+      allow update: if isValidId(batchId) && isValidHotspotBatch(incoming()) && incoming().branchId == existing().branchId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('hotspot.generate')) && incoming().diff(existing()).affectedKeys().hasOnly(['usedCount']);
+      allow delete: if isValidId(batchId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('hotspot.generate'));
+    }
+
+    // 11. WhatsApp Templates
+    match /whatsapp_templates/{templateId} {
+      allow get: if isValidId(templateId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(templateId) && isValidWaTemplate(incoming()) && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('whatsapp.send'));
+      allow update: if isValidId(templateId) && isValidWaTemplate(incoming()) && incoming().branchId == existing().branchId && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('whatsapp.send')) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'triggerEvent', 'gatewayProvider', 'messageBody', 'active', 'updatedAt']);
+      allow delete: if isValidId(templateId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('whatsapp.send'));
+    }
+
+    // 12. WhatsApp Logs (append-only audit trail)
+    match /whatsapp_logs/{logId} {
+      allow get: if isValidId(logId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(logId) && isValidWaLog(incoming()) && incoming().sentBy == request.auth.uid && incoming().createdAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('whatsapp.send'));
+      allow update: if false;
+      allow delete: if isValidId(logId) && isSuperAdmin();
+    }
+
+    // 13. Meta Seed Sentinel
+    match /meta/{docId} {
+      allow get: if isValidId(docId) && isVerified();
+      allow list: if false;
+      allow create: if isValidId(docId) && isValidMetaSeed(incoming()) && incoming().initializedBy == request.auth.uid && incoming().initializedAt == request.time && isSuperAdmin();
+      allow update: if false;
+      allow delete: if isValidId(docId) && isSuperAdmin();
+    }
+
+    // 14. FTTH Nodes (OLT, ODC, ODP, Closure, Customer drops)
+    match /ftth_nodes/{nodeId} {
+      allow get: if isValidId(nodeId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(nodeId) && isValidFtthNode(incoming()) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('ftth.manage'));
+      allow update: if isValidId(nodeId) && isValidFtthNode(incoming()) && incoming().branchId == existing().branchId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('ftth.manage')) && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'nodeType', 'lat', 'lng', 'capacityPorts', 'usedPorts', 'splitter', 'rxPowerDbm', 'parentCode', 'status', 'notes', 'updatedAt']);
+      allow delete: if isValidId(nodeId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('ftth.manage'));
+    }
+
+    // 15. FTTH Fiber Links (Feeder, Distribution, Drop)
+    match /ftth_links/{linkId} {
+      allow get: if isValidId(linkId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(linkId) && isValidFtthLink(incoming()) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('ftth.manage'));
+      allow update: if isValidId(linkId) && isValidFtthLink(incoming()) && incoming().branchId == existing().branchId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('ftth.manage')) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'linkType', 'fromNodeId', 'toNodeId', 'coreCount', 'lengthMeters', 'status', 'updatedAt']);
+      allow delete: if isValidId(linkId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('ftth.manage'));
+    }
+
+    // 16. Outage Tickets (Gangguan Pelanggan)
+    match /outage_tickets/{ticketId} {
+      allow get: if isValidId(ticketId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(ticketId) && isValidOutageTicket(incoming()) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('tickets.manage'));
+      allow update: if isValidId(ticketId) && isValidOutageTicket(incoming()) && incoming().branchId == existing().branchId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('tickets.manage')) && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'customerName', 'pppoeUser', 'phone', 'category', 'priority', 'status', 'description', 'assignedTo', 'resolutionNote', 'updatedAt']);
+      allow delete: if isValidId(ticketId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('tickets.manage'));
+    }
+
+    // 17. RADIUS Servers (no plaintext secrets; references secretEnvKey)
+    match /radius_servers/{serverId} {
+      allow get: if isValidId(serverId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(serverId) && isValidRadiusServer(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('radius.manage'));
+      allow update: if isValidId(serverId) && isValidRadiusServer(incoming()) && incoming().branchId == existing().branchId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('radius.manage')) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'host', 'authPort', 'acctPort', 'coaPort', 'nasIp', 'secretEnvKey', 'engine', 'status', 'lastSync', 'notes', 'updatedAt']);
+      allow delete: if isValidId(serverId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('radius.manage'));
+    }
+
+    // 18. RADIUS Profiles (synced from packages -> radgroupreply)
+    match /radius_profiles/{profileId} {
+      allow get: if isValidId(profileId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(profileId) && isValidRadiusProfile(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('radius.manage'));
+      allow update: if isValidId(profileId) && isValidRadiusProfile(incoming()) && incoming().branchId == existing().branchId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('radius.manage')) && incoming().diff(existing()).affectedKeys().hasOnly(['packageId', 'groupName', 'mikrotikRateLimit', 'burstLimit', 'addressPool', 'framedProtocol', 'simultaneousUse', 'sessionTimeoutSec', 'idleTimeoutSec', 'syncStatus', 'lastSync', 'updatedAt']);
+      allow delete: if isValidId(profileId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('radius.manage'));
+    }
+
+    // 19. Customer Registrations (pendaftaran & verifikasi calon pelanggan)
+    match /customer_registrations/{regId} {
+      allow get: if isValidId(regId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(regId) && isValidRegistration(incoming()) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('customers.manage'));
+      allow update: if isValidId(regId) && isValidRegistration(incoming()) && incoming().branchId == existing().branchId && incoming().regCode == existing().regCode && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('customers.manage')) && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'nik', 'phone', 'email', 'address', 'serviceType', 'packageId', 'packageName', 'monthlyFee', 'source', 'status', 'lat', 'lng', 'photoDataUrl', 'notes', 'reviewNote', 'reviewedBy', 'reviewedAt', 'convertedCustomerId', 'updatedAt']);
+      allow delete: if isValidId(regId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('customers.manage'));
+    }
+
+    // 20. Managed Files (File Manager: foto pelanggan, logo, dokumen, config, backup DB)
+    match /managed_files/{fileId} {
+      allow get: if isValidId(fileId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(fileId) && isValidManagedFile(incoming()) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || (incoming().category != 'backup' && hasPermission('customers.manage')));
+      allow update: if isValidId(fileId) && isValidManagedFile(incoming()) && incoming().branchId == existing().branchId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || (existing().category != 'backup' && incoming().category != 'backup' && hasPermission('customers.manage'))) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'mimeType', 'sizeBytes', 'storageKind', 'dataUrl', 'externalUrl', 'customerId', 'customerName', 'isActiveLogo', 'notes', 'updatedAt']);
+      allow delete: if isValidId(fileId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || (existing().category != 'backup' && hasPermission('customers.manage')));
+    }
+
+    // 21. Ledger Entries (Pembukuan & Laporan Pajak)
+    match /ledger_entries/{entryId} {
+      allow get: if isValidId(entryId) && canAccessBranch(existing().branchId);
+      allow list: if hasBranchListAccess();
+      allow create: if isValidId(entryId) && isValidLedgerEntry(incoming()) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time && branchExists(incoming().branchId) && canAccessBranch(incoming().branchId) && (isSuperAdmin() || hasPermission('invoices.manage'));
+      allow update: if isValidId(entryId) && isValidLedgerEntry(incoming()) && incoming().branchId == existing().branchId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('invoices.manage')) && incoming().diff(existing()).affectedKeys().hasOnly(['entryDate', 'period', 'entryType', 'category', 'description', 'referenceNo', 'amount', 'taxAmount', 'paymentMethod', 'notes', 'updatedAt']);
+      allow delete: if isValidId(entryId) && canAccessBranch(existing().branchId) && (isSuperAdmin() || hasPermission('invoices.manage'));
+    }
+
+    // 22. App Configuration (Profil Perusahaan, Rekening Bank, Payment Gateway)
+    match /app_settings/{settingId} {
+      allow get: if isValidId(settingId) && (isSuperAdmin() || hasActiveProfile());
+      allow list: if isSuperAdmin() || hasActiveProfile();
+      allow create: if isValidId(settingId) && isValidAppConfig(incoming()) && incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time && isSuperAdmin();
+      allow update: if isValidId(settingId) && isValidAppConfig(incoming()) && incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time && isSuperAdmin();
+      allow delete: if isValidId(settingId) && isSuperAdmin();
+    }
+  }
+}

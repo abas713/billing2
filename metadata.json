@@ -1,0 +1,6 @@
+{
+  "name": "NusaNet Billing",
+  "description": "Aplikasi billing internet ISP multi-cabang dengan custom role permissions serta integrasi GenieACS, MikroTik, OLT, WhatsApp Gateway, generator voucher Hotspot, dan paket struktur PHP/MySQL.",
+  "requestFramePermissions": ["camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
